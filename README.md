@@ -61,9 +61,14 @@ docker logs -f grammary
 ```
 
 `GRAMMARY_MODEL` env var overrides the model (default `claude-haiku-5-5` —
-fastest; `claude-sonnet-5-5` is slower but stronger). The server turns thinking
-off and pins effort to `medium` (Haiku 5.5 takes disabled thinking only at
-`high` or below). Note: the extension calls port `8917` hardcoded — if you change
+fastest; `claude-sonnet-5-5` is slower but stronger). The model decides for each
+text whether to think before it answers (adaptive thinking, effort pinned to
+`medium` — the CLI's own default is `high`); it does on about three texts in
+four, which adds some 0.4 s. Turning thinking off was measured and rejected:
+answers come sooner, but fixes that depend on the chat context and the tone of
+translations get noticeably worse.
+
+Note: the extension calls port `8917` hardcoded — if you change
 `GRAMMARY_PORT`, also change `SERVER` in `extension/background.js` **and**
 `host_permissions` in `extension/manifest.json`, then reload the extension on
 `chrome://extensions` (the manifest is only re-read on reload). `up.ps1` prints

@@ -331,9 +331,12 @@ class AgentWorker<R> {
         disallowedTools: ['Bash', 'Write', 'Edit', 'NotebookEdit', 'WebFetch', 'WebSearch'],
         permissionMode: 'bypassPermissions',
         settingSources: [],
-        thinking: { type: 'disabled' },
-        // the CLI would default to 'high'; medium is plenty for a fix or a
-        // translation (and Haiku 5.5 takes disabled thinking only up to 'high')
+        // The model decides per text whether to think first, and does on about
+        // three in four. Measured on Haiku 5.5: with thinking off an answer
+        // comes ~0.4 s sooner, but fixes that need the chat context and the
+        // register of translations get worse — so it stays on.
+        thinking: { type: 'adaptive' },
+        // the CLI would default to 'high'; medium is plenty for a fix or a translation
         effort: 'medium',
       },
     } as any) as AgentWorker<R>['q'];
