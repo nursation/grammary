@@ -136,9 +136,18 @@ If the text was edited while a request was in flight, nothing is overwritten.
 ## Latency
 
 Fixes and translations each have their own persistent agent session, both
-pre-warmed at container start, so a request answers in a few seconds and a
-fix never waits behind a translation. Each session is recycled every 50
-requests to keep its context (and latency) bounded.
+pre-warmed at container start, so a fix never waits behind a translation.
+
+A request costs one model call: the server answers the moment the model hands
+in the result (`submit_fix` / `submit_translation`) and does not wait for the
+closing reply the model writes after it. The sessions carry none of Claude
+Code's built-in tools, so the prompt is just the instructions and that one tool
+(about 3k tokens) — small enough that the first request after an idle hour,
+when the prompt cache has gone cold, is not far behind a warm one. A chat-sized
+text typically comes back in 1–3 seconds.
+
+Each session is recycled every 50 requests to keep its context (and latency)
+bounded.
 
 ## Limitations
 
@@ -146,4 +155,5 @@ requests to keep its context (and latency) bounded.
   no textareas inside shadow DOM.
 - Texts over 20 000 characters are rejected by the server.
 - Each session runs one request at a time; concurrent clicks of the same kind
-  queue up.
+  queue up, and a click within a second of the previous answer first waits for
+  that turn's closing reply.

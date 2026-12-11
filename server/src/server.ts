@@ -24,6 +24,17 @@ const JOB_TIMEOUT_MS = 90_000;
 const DEADLINE_MS = 100_000;
 const MIN_ATTEMPT_MS = 10_000;
 
+/**
+ * A request is answered the moment the model calls the tool, while the turn
+ * goes on for another second or so: the model still writes a closing reply.
+ * The session takes its next text only once that turn has ended; a turn still
+ * open this long after its result is wedged, and the session is replaced.
+ * (Ending the turn at the tool call with a PostToolUse hook is no shortcut:
+ * the hook's stop note stays in the session, and the model then declines to
+ * submit some of the texts that follow.)
+ */
+const TURN_END_GRACE_MS = 15_000;
+
 const FixSchema = z.object({
   fixed_text: z
     .string()
@@ -201,11 +212,17 @@ const TRANSLATE: Task<z.infer<typeof TranslationSchema>> = {
   result: (args) => TranslationSchema.parse(args),
 };
 
-interface JobOutcome<R> {
+/** what a request gets from its session */
+interface Answer<R> {
   result: R;
+  /** the turn's cost: known only when the turn ends, after the result is out */
+  costUsd: Promise<number | undefined>;
+}
+
+interface JobOutcome<R> extends Answer<R> {
   model: string;
+  /** until the result was in hand, queue wait included */
   durationMs: number;
-  costUsd?: number;
 }
 
 /* ------------------------------------------------------------------ */
@@ -215,7 +232,9 @@ interface JobOutcome<R> {
 /* per call. So instead of one query per request, one streaming-input  */
 /* session per task (fix, translate) stays alive and each request      */
 /* arrives as a new user message — per-request latency is then just    */
-/* the model turns.                                                    */
+/* the one model call that ends in the tool call: the result goes out  */
+/* right there, and the closing reply the model writes after it is     */
+/* nobody's wait.                                                      */
 /* ------------------------------------------------------------------ */
 
 type SdkModule = typeof import('@anthropic-ai/claude-agent-sdk');
@@ -247,8 +266,15 @@ class Channel implements AsyncIterable<unknown> {
 }
 
 interface Waiter<R> {
-  resolve: (r: { result: R; costUsd?: number }) => void;
+  resolve: (result: R) => void;
   reject: (e: Error) => void;
+}
+
+/** a turn in flight: it outlives its request by the model's closing reply */
+interface Turn {
+  /** settles when the turn ends, with its cost if the CLI reported one */
+  ended: Promise<number | undefined>;
+  end: (costUsd?: number) => void;
 }
 
 /** the API refused the turn (expired login, rate limit, ...): a fresh session won't help */
@@ -261,9 +287,10 @@ class AgentWorker<R> {
   private readonly task: Task<R>;
   private channel = new Channel();
   private q: AsyncGenerator<unknown, void> & { interrupt?: () => Promise<unknown> };
-  private captured: R | null = null;
   private apiError: ApiError | null = null;
+  /** the request whose result is still owed */
   private waiter: Waiter<R> | null = null;
+  private turn: Turn | null = null;
   private lastCostUsd = 0;
 
   constructor(sdk: SdkModule, task: Task<R>) {
@@ -271,9 +298,20 @@ class AgentWorker<R> {
     const sink = sdk.createSdkMcpServer({
       name: 'grammary',
       version: '1.0.0',
+      // in the prompt from the first turn, never deferred behind a tool search
+      alwaysLoad: true,
       tools: [
         sdk.tool(task.toolName, task.toolDescription, task.schema.shape, async (args: unknown) => {
-          this.captured = task.result(args);
+          const result = task.result(args);
+          // the result is in: the request gets it now and does not wait for
+          // the closing reply the model writes once this call returns
+          const w = this.waiter;
+          this.waiter = null;
+          if (w) w.resolve(result);
+          else if (this.turn) {
+            // the model changed its mind after «принято»: the first result is already out
+            console.warn(`[grammary] ${task.name}: a second ${task.toolName} in one turn came too late and was dropped`);
+          }
           return { content: [{ type: 'text' as const, text: 'принято' }] };
         }),
       ],
@@ -285,7 +323,11 @@ class AgentWorker<R> {
         model: MODEL,
         systemPrompt: task.systemPrompt,
         mcpServers: { grammary: sink },
+        // no built-in tools: the model only ever calls the one above, and
+        // their definitions were most of every prompt
+        tools: [],
         allowedTools: [`mcp__grammary__${task.toolName}`],
+        // a second fence, should a built-in ever get past `tools`
         disallowedTools: ['Bash', 'Write', 'Edit', 'NotebookEdit', 'WebFetch', 'WebSearch'],
         permissionMode: 'bypassPermissions',
         settingSources: [],
@@ -300,11 +342,16 @@ class AgentWorker<R> {
   }
 
   /** one request at a time — the caller serializes via its lane's queue */
-  run(prompt: string): Promise<{ result: R; costUsd?: number }> {
+  async run(prompt: string): Promise<Answer<R>> {
+    // the previous request's turn may still be writing its closing reply
+    if (!(await this.turnEnded(TURN_END_GRACE_MS))) throw new Error('the previous turn never ended');
+    if (this.dead) throw new Error('agent session ended');
     return new Promise((resolve, reject) => {
-      this.captured = null;
+      let end!: Turn['end'];
+      const ended = new Promise<number | undefined>((r) => (end = r));
+      this.turn = { ended, end };
       this.apiError = null;
-      this.waiter = { resolve, reject };
+      this.waiter = { resolve: (result) => resolve({ result, costUsd: ended }), reject };
       this.channel.push({
         type: 'user',
         parent_tool_use_id: null,
@@ -317,8 +364,29 @@ class AgentWorker<R> {
   dispose(): void {
     this.dead = true;
     this.channel.close();
+    this.endTurn();
     this.q.interrupt?.().catch(() => {});
     this.q.return?.(undefined).catch?.(() => {});
+  }
+
+  /** false if the turn in flight is still open after `withinMs` */
+  private async turnEnded(withinMs: number): Promise<boolean> {
+    if (!this.turn) return true;
+    let timer: NodeJS.Timeout;
+    const late = new Promise<boolean>((r) => {
+      timer = setTimeout(() => r(false), withinMs);
+    });
+    try {
+      return await Promise.race([this.turn.ended.then(() => true), late]);
+    } finally {
+      clearTimeout(timer!);
+    }
+  }
+
+  private endTurn(costUsd?: number): void {
+    const turn = this.turn;
+    this.turn = null;
+    turn?.end(costUsd);
   }
 
   private async consume(): Promise<void> {
@@ -341,25 +409,22 @@ class AgentWorker<R> {
           continue;
         }
         if (m.type !== 'result') continue;
-        const w = this.waiter;
-        this.waiter = null;
-        if (!w) continue;
         // total_cost_usd is cumulative across the streaming session
         const total = typeof m.total_cost_usd === 'number' ? m.total_cost_usd : this.lastCostUsd;
         const costUsd = Math.max(0, total - this.lastCostUsd);
         this.lastCostUsd = total;
-        if (this.captured !== null) {
-          w.resolve({ result: this.captured, costUsd });
-        } else {
-          w.reject(
-            this.apiError ??
-              new Error(
-                m.subtype && m.subtype !== 'success'
-                  ? `agent turn ended with subtype=${m.subtype}`
-                  : `${this.task.toolName} was never called`,
-              ),
-          );
-        }
+        this.endTurn(costUsd);
+        // a request still waiting when its turn is over never got its tool call
+        const w = this.waiter;
+        this.waiter = null;
+        w?.reject(
+          this.apiError ??
+            new Error(
+              m.subtype && m.subtype !== 'success'
+                ? `agent turn ended with subtype=${m.subtype}`
+                : `${this.task.toolName} was never called`,
+            ),
+        );
       }
       this.fail(new Error('agent session ended'));
     } catch (err) {
@@ -371,6 +436,7 @@ class AgentWorker<R> {
     if (!this.dead) console.error(`[grammary] ${this.task.name} session died:`, err.message);
     this.dead = true;
     this.channel.close();
+    this.endTurn();
     const w = this.waiter;
     this.waiter = null;
     w?.reject(err);
@@ -424,7 +490,7 @@ async function runJob<R>(
   const started = Date.now();
   const remaining = () => DEADLINE_MS - (Date.now() - started);
 
-  const attempt = async (budgetMs: number): Promise<{ result: R; costUsd?: number }> => {
+  const attempt = async (budgetMs: number): Promise<Answer<R>> => {
     const w = await lane.getWorker();
     let timer: NodeJS.Timeout;
     const timeout = new Promise<never>((_, reject) => {
@@ -461,7 +527,12 @@ async function runJob<R>(
     }
   });
 
-  return { result: out.result, model: MODEL, durationMs: Date.now() - started, costUsd: out.costUsd };
+  return { ...out, model: MODEL, durationMs: Date.now() - started };
+}
+
+/** one log line per request, written once its turn has ended and the cost is known */
+function logDone(what: string, costUsd: Promise<number | undefined>): void {
+  void costUsd.then((cost) => console.log(`[grammary] ${what} ($${cost?.toFixed(4) ?? '?'})`));
 }
 
 /** same rule the SDK itself applies when deciding whether it can authenticate */
@@ -537,11 +608,13 @@ const server = createServer(async (req, res) => {
       const context = readContext(body?.context);
       const withContext = context.length > 0 ? ` with ${context.length} context messages` : '';
       if (req.url === '/fix') {
-        const { result: fixed, ...meta } = await runJob(fixLane, renderPrompt(text, context), () => res.destroyed);
-        console.log(
-          `[grammary] fixed ${text.length} chars${withContext} in ${meta.durationMs}ms ($${meta.costUsd?.toFixed(4) ?? '?'})`,
-        );
+        const {
+          result: fixed,
+          costUsd,
+          ...meta
+        } = await runJob(fixLane, renderPrompt(text, context), () => res.destroyed);
         send(res, 200, { ok: true, fixed: withoutYo(fixed), ...meta });
+        logDone(`fixed ${text.length} chars${withContext} in ${meta.durationMs}ms`, costUsd);
         return;
       }
       const to = typeof body?.to === 'string' && Object.hasOwn(LANGUAGES, body.to) ? body.to : '';
@@ -549,23 +622,24 @@ const server = createServer(async (req, res) => {
         send(res, 400, { ok: false, error: `to must be one of: ${Object.keys(LANGUAGES).join(', ')}` });
         return;
       }
-      const { result: translation, ...meta } = await runJob(
-        translateLane,
-        renderTranslatePrompt(text, LANGUAGES[to], context),
-        () => res.destroyed,
-      );
+      const {
+        result: translation,
+        costUsd,
+        ...meta
+      } = await runJob(translateLane, renderTranslatePrompt(text, LANGUAGES[to], context), () => res.destroyed);
       // a text already in the target language goes back byte for byte: the
       // model only names the source language (that call doesn't depend on the
       // target, so a warm session can't mix the two up), the server compares
       const unchanged = translation.source_language === to;
-      console.log(
-        `[grammary] translated ${text.length} chars${withContext} ${translation.source_language} → ${to}${unchanged ? ' (nothing to translate)' : ''} in ${meta.durationMs}ms ($${meta.costUsd?.toFixed(4) ?? '?'})`,
-      );
       send(res, 200, {
         ok: true,
         translated: unchanged ? text : withoutYo(translation.translated_text),
         ...meta,
       });
+      logDone(
+        `translated ${text.length} chars${withContext} ${translation.source_language} → ${to}${unchanged ? ' (nothing to translate)' : ''} in ${meta.durationMs}ms`,
+        costUsd,
+      );
       return;
     }
     send(res, 404, { ok: false, error: 'not found' });
